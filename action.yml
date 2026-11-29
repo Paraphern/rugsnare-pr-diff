@@ -1,5 +1,5 @@
 name: 'RugSnare PR diff'
-description: 'Post a human-readable diff of MCP tool contracts (tools, prompts, resources) on pull requests: reviewers see the changed words, not hashes.'
+description: 'Show changes to MCP tools, prompts, and resources in pull requests with a human-readable contract diff.'
 branding:
   icon: 'shield'
   color: 'orange'
