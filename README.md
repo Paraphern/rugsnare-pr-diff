@@ -22,6 +22,7 @@ jobs:
       - uses: Paraphern/rugsnare-pr-diff@v1
         with:
           config: .mcp.json
+          rugsnare-ref: v1.7.2
 ```
 
 The comment lists, per server: unchanged tool contracts (green), schema and description changes with direction grading (BREAKING / LOOSENED / EXPANDED / NOTATION / COSMETIC), new unapproved tools, and approved tools that disappeared. Identical changes are grouped into one line so an SDK-wide wave reads as one entry, not thirty. Prompts and resources are compared too: a pinned prompt that changed its text, a new prompt, a served resource that disappeared, all appear in their own sections. When drift is found the check fails (configurable).
