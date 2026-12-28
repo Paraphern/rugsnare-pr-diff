@@ -15,7 +15,7 @@ inputs:
   rugsnare-ref:
     description: 'Which rugsnare version to run (used when use-workspace is false); pinned to a release tag, bump deliberately'
     required: false
-    default: 'v1.5.0'
+    default: 'v1.10.1'
   use-workspace:
     description: 'Use the rugsnare copy already present in the calling repository (for the rugsnare repo itself); default false = self-checkout'
     required: false
@@ -30,13 +30,14 @@ runs:
   steps:
     - name: Self-checkout the rugsnare tool
       if: ${{ inputs.use-workspace != 'true' }}
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
+        persist-credentials: false
         repository: Paraphern/rugsnare
         ref: ${{ inputs.rugsnare-ref }}
         path: rugsnare-tool
 
-    - uses: actions/setup-node@v4
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
       with:
         node-version: 22
 
@@ -48,7 +49,6 @@ runs:
         RUGSNARE_CWD: ${{ inputs.working-directory }}
         RUGSNARE_FAIL_ON_DRIFT: ${{ inputs.fail-on-drift }}
         GITHUB_TOKEN: ${{ github.token }}
-        GITHUB_CONTEXT: ${{ toJSON(github) }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
       run: node "${{ github.action_path }}/pr-comment.mjs"
       shell: bash
@@ -61,7 +61,6 @@ runs:
         RUGSNARE_CWD: ${{ inputs.working-directory }}
         RUGSNARE_FAIL_ON_DRIFT: ${{ inputs.fail-on-drift }}
         GITHUB_TOKEN: ${{ github.token }}
-        GITHUB_CONTEXT: ${{ toJSON(github) }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
       run: node "${{ github.action_path }}/pr-comment.mjs"
       shell: bash

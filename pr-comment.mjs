@@ -6,7 +6,7 @@
  * a config file, and posts (or updates) a PR comment with a HUMAN-READABLE
  * diff of tool contracts - reviewers see the changed words, not hashes.
  *
- * Runs in-process (imports rugsnare modules directly, spawns nothing).
+ * Runs the comparison in-process. Discovery starts configured stdio commands.
  * Environment:
  *   RUGSNARE_SRC       – path to rugsnare/product/src (workspace or self-checkout)
  *   RUGSNARE_CONFIG    – path to the mcp config (relative to RUGSNARE_CWD)
@@ -17,6 +17,13 @@
  */
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+
+// Keep comment credentials out of the environment inherited by MCP children.
+const commentToken = process.env.GITHUB_TOKEN;
+const eventContext = JSON.parse(process.env.GITHUB_CONTEXT || '{}');
+delete process.env.GITHUB_TOKEN;
+delete process.env.GITHUB_CONTEXT;
+delete process.env.GH_TOKEN;
 
 const srcDir = process.env.RUGSNARE_SRC;
 const cwd = process.env.RUGSNARE_CWD || process.cwd();
@@ -29,7 +36,13 @@ if (!srcDir || !configFile) {
 }
 
 const mod = (name) => import(pathToFileURL(path.join(srcDir, name)).href);
-const { loadPins, compareTools, policyVersionFor } = await mod('pins.js');
+const { loadPins, compareTools, policyVersionFor, summarizeVerdicts } = await mod('pins.js');
+// Keep explicit older CLI pins usable. The previous external default (v1.5.0) lacks the class counter.
+function summarize(rows) {
+  if (typeof summarizeVerdicts === 'function') return summarizeVerdicts(rows);
+  const count = rows.reduce((n, r) => n + r.verdicts.filter(v => v.status !== 'UNCHANGED').length, 0);
+  return `${count} finding${count === 1 ? '' : 's'}`;
+}
 const { fetchTools } = await mod('rpc.js');
 const { toolHash } = await mod('hash.js');
 const { comparePinned, promptHash, resourceHash } = await mod('prompts.js');
@@ -45,26 +58,34 @@ const pins = loadPins(cwd);
 // drift violates §3.1 and confuses reviewers with stale BREAKING classes.
 const currentPolicy = policyVersionFor();
 if ((pins.policyVersion ?? null) !== currentPolicy) {
+  // affordance (apify#1514): the class-count headline is computed by the
+  // real counter (summarizeVerdicts) on a synthetic POLICY verdict - never
+  // hardcoded, so the summary stays honest if the policy stop-rule ever
+  // reports more (or fewer) than one finding
+  const policySummary = summarize([{ verdicts: [{ status: 'DRIFT', driftType: 'POLICY' }] }]);
   const body = [
     '<!-- rugsnare-pr-diff -->',
     '## 🪤 RugSnare - MCP tool contract diff',
+    '',
+    // affordance (apify#1514): the class counts headline, before anything else
+    `**summary:** ${policySummary}`,
     '',
     '### ⛔ POLICY - pins graded under a different verifier policy',
     '',
     `Pins were taken under \`${pins.policyVersion ?? 'pre-1.4'}\`; this check runs \`${currentPolicy}\`.`,
     '',
     'The grading rules changed between these versions, so every drift class below would be misleading.',
-    'Re-run `rugsnare scan` on main and commit the updated `.rugsnare/pins.json` to grade under the current policy.',
+    'Compare with the previous CLI first. Back up the project and review the original configuration before refreshing pins on the signing machine.',
     '',
     '---',
-    '_This is not server drift - the vendor did nothing wrong. PIN-SPEC §3.1: the ruler changed._',
+    '_The verifier changed. Server drift has not yet been evaluated. See PIN-SPEC §3.1._',
   ].join('\n');
   console.log(body);
   // still post the comment so reviewers see WHY the check failed
-  const ctx0 = JSON.parse(process.env.GITHUB_CONTEXT || '{}');
+  const ctx0 = eventContext;
   const pr0 = ctx0.event?.number ?? Number(process.env.PR_NUMBER ?? 0);
-  if (pr0 && process.env.GITHUB_TOKEN) {
-    const headers = { Authorization: `Bearer ${process.env.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'rugsnare-pr-diff' };
+  if (pr0 && commentToken) {
+    const headers = { Authorization: `Bearer ${commentToken}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'rugsnare-pr-diff' };
     const repo0 = process.env.GITHUB_REPOSITORY || ctx0.repository;
     await fetch(`https://api.github.com/repos/${repo0}/issues/${pr0}/comments`, { method: 'POST', headers, body: JSON.stringify({ body }) });
   }
@@ -126,11 +147,19 @@ function advisoryWarning(description) {
 }
 
 let findings = 0;
-const lines = ['<!-- rugsnare-pr-diff -->', '## 🪤 RugSnare - MCP tool contract diff', ''];
+// affordance (apify#1514): the grader's class counts are the FIRST content
+// line - before any per-tool section, so a prose-only window can never be
+// retold as "breaking" by someone skimming the comment
+const summary = summarize(report.map(r => ({
+  verdicts: [...r.verdicts, ...(r.promptVerdicts ?? []), ...(r.resourceVerdicts ?? [])],
+})));
+const lines = ['<!-- rugsnare-pr-diff -->', '## 🪤 RugSnare - MCP tool contract diff', '', `**summary:** ${summary}`, ''];
 for (const r of report) {
   const { server, verdicts } = r;
   const bad = verdicts.filter((v) => v.status !== 'UNCHANGED');
-  if (bad.length === 0) {
+  const otherCount = [...(r.promptVerdicts ?? []), ...(r.resourceVerdicts ?? [])]
+    .filter(v => v.status !== 'UNCHANGED').length;
+  if (bad.length === 0 && otherCount === 0) {
     lines.push(`**${server}** - 🟢 all ${verdicts.length} tool contracts unchanged`, '');
     continue;
   }
@@ -159,7 +188,7 @@ for (const r of report) {
     driftGroups.get(sig).tools.push(v.tool);
   }
 
-  lines.push(`**${server}** - ${bad.length} finding(s):`, '');
+  lines.push(`**${server}** - ${bad.length + otherCount} finding(s):`, '');
 
   for (const { tools, sample } of driftGroups.values()) {
     const g = gradeIcon[sample.driftType] ?? '🔴';
@@ -271,14 +300,14 @@ const body = lines.join('\n');
 console.log(body);
 
 // ---- 3. post or update the PR comment ----
-const ctx = JSON.parse(process.env.GITHUB_CONTEXT || '{}');
+const ctx = eventContext;
 const repo = process.env.GITHUB_REPOSITORY || ctx.repository; // owner/name
 const prNumber = ctx.event?.number ?? Number(process.env.PR_NUMBER ?? 0);
 const api = `https://api.github.com/repos/${repo}`;
 
-if (prNumber && process.env.GITHUB_TOKEN) {
+if (prNumber && commentToken) {
   const headers = {
-    Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+    Authorization: `Bearer ${commentToken}`,
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
     'User-Agent': 'rugsnare-pr-diff',
