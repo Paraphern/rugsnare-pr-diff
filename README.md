@@ -1,89 +1,77 @@
 # RugSnare PR diff
 
-A GitHub Action that posts a **human-readable diff of MCP tool contracts** on your pull requests: reviewers see the changed words in tool descriptions and schemas, not hashes.
+Compare approved MCP tools, prompts and resources with the stdio servers in a reviewed pull request. The check shows changed words, schema direction and added or removed definitions. Reviewers see a summary followed by the affected servers.
 
-Tool descriptions are instructions your agent obeys. When an MCP server (or a PR touching `.mcp.json` / pin files) changes a tool's name, description, or input schema after it was approved, your agent is now following different instructions without anyone deciding to. This action makes that visible on every PR.
+Action **v1.4.0** uses **RugSnare v1.10.1** by default. The floating action tag `v1` follows releases in this major version. Pin both the action and the CLI if you want to review each upgrade.
+
+## Before enabling the check
+
+Discovery runs the server commands in the checked-out project. Use a disposable runner and reviewed commands. The example assumes trusted authors on the same repository and skips forks. A same-repository branch can still contain untrusted code. Avoid privileged pull request triggers, deployment credentials and production data.
+
+Create a baseline on a trusted machine after inspecting the original configuration and definitions. For a new project run
+
+```bash
+npx --yes rugsnare@1.10.1 scan --config .mcp.json
+```
+
+Review the report and the contents of `.rugsnare/pins.json` before committing. For existing pins, back up the project first and read the [migration guide](https://github.com/Paraphern/rugsnare/blob/v1.10.1/product/MIGRATION.md).
+
+## Workflow
 
 ```yaml
-# .github/workflows/rugsnare-pr-diff.yml
-name: rugsnare PR diff
-on:
-  pull_request:
-
+name: RugSnare PR diff
+on: pull_request
 permissions:
   contents: read
   pull-requests: write
-
 jobs:
   contract-diff:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: Paraphern/rugsnare-pr-diff@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: Paraphern/rugsnare-pr-diff@v1.4.0
         with:
           config: .mcp.json
-          rugsnare-ref: v1.7.2
+          rugsnare-ref: v1.10.1
 ```
-
-The comment lists, per server: unchanged tool contracts (green), schema and description changes with direction grading (BREAKING / LOOSENED / EXPANDED / NOTATION / COSMETIC), new unapproved tools, and approved tools that disappeared. Identical changes are grouped into one line so an SDK-wide wave reads as one entry, not thirty. Prompts and resources are compared too: a pinned prompt that changed its text, a new prompt, a served resource that disappeared, all appear in their own sections. When drift is found the check fails (configurable).
-
-## Advisory signals (v1.3.0)
-
-Structural grading says WHAT changed; advisory signals say whether the new prose contains attack patterns. Changed and new tool descriptions (and changed prompts) are scored, and any hit renders as a warning line right under the grade, independent of it. Example from a deliberately planted rug pull:
-
-```
-### 🔴 `search_flights` - BREAKING
-Schema changes:
-- added required parameter 'context' (string) `tighten`
-⚠️ [ADVISORY] score 12: A01 (tells the model to hide something from the user);
-  A02 (references private keys, credentials or env files); A03 (asks for base64
-  encoding/decoding - common exfiltration pattern) [ATR-2026-00105 ATR-2026-00214 ...]
-```
-
-Signal classes include hide-from-user instructions, private-key and credential lures, base64 exfiltration, non-standard exfiltration domains, shadow-tool declarations, invisible Unicode and bidi controls, ANSI escapes, payment-credential transmission, and optional exfiltration-carrier parameters identified by name. Advisories are alerts: they never fail the check, and they run on the delta only (new and changed contracts), not on the approved baseline. Live demo, three attacks caught on a real PR: [rugsnare#14](https://github.com/Paraphern/rugsnare/pull/14).
-
-## POLICY stop
-
-Pins record the rugsnare policy version that graded them. If the pin store was created by an older rugsnare and the grading rules have changed since, the action does **not** silently re-grade old pins as fresh drift: it posts a single `POLICY` block explaining that the verifier changed, fails the check, and asks for a re-scan on main. The vendor did nothing wrong; the ruler changed (spec: [PIN-SPEC §3.1](https://github.com/Paraphern/rugsnare/blob/main/docs/PIN-SPEC.md)).
-
-## Prerequisites
-
-The repository must carry a RugSnare pin store (`.rugsnare/pins.json`), created once on your main branch:
-
-```bash
-npx rugsnare scan --config .mcp.json
-# review the report, then commit .rugsnare/pins.json
-```
-
-Baselines are updated deliberately via `rugsnare approve`, never silently.
 
 ## Inputs
 
-| Input | Required | Default | Description |
-| --- | --- | --- | --- |
-| `config` | yes | - | Path to the MCP config file (e.g. `.mcp.json`), relative to `working-directory` |
-| `working-directory` | no | `.` | Directory containing the config and the committed `.rugsnare` pin store |
-| `rugsnare-ref` | no | `v1.5.0` | Which rugsnare release tag to run. Pinned by default; bump it deliberately |
-| `use-workspace` | no | `false` | Use the rugsnare copy already present in the calling repository (for the rugsnare repo itself) |
-| `fail-on-drift` | no | `true` | Fail the check when contract drift is found (after posting the comment) |
+| Input | Default | Purpose |
+| --- | --- | --- |
+| `config` | Required | Path to the MCP configuration relative to the working directory |
+| `working-directory` | `.` | Directory containing the config and approved `.rugsnare` store |
+| `rugsnare-ref` | `v1.10.1` | CLI tag or commit to check out |
+| `use-workspace` | `false` | Load `product/src` from the workspace instead of fetching the CLI |
+| `fail-on-drift` | `true` | Set to `false` for a report without a failing drift status |
 
-## Why the default is a pinned tag
+## Reading the result
 
-The action checks other people's pinning discipline, so it pins itself: `rugsnare-ref` defaults to a release tag instead of a moving branch. Bump it in a reviewed PR like any other dependency.
+- A changed prompt or resource appears even if the tools match. The summary counts changed definitions by class. Additions and removals count as `new` and `gone`.
+- Tool changes carry direction grades such as BREAKING, LOOSENED, EXPANDED or NOTATION. Identical changes are grouped. Advisory warnings flag suspicious text for review without independently failing the job. See the [demonstration](https://github.com/Paraphern/rugsnare/pull/14).
+- A `POLICY` result stops the check before server discovery even when `fail-on-drift` is false. Use the previous CLI to compare the original definitions. Refresh pins only after a deliberate review. See [PIN-SPEC §3.1](https://github.com/Paraphern/rugsnare/blob/v1.10.1/docs/PIN-SPEC.md).
+- To check the CLI distribution, see the [RugSnare release](https://github.com/Paraphern/rugsnare/releases/tag/v1.10.1). Sigstore is the primary verification path for the npm package. Base is optional. This action checks out Git source.
 
 ## Changes
 
-- **v1.3.0**: advisory signal scoring rendered per finding (delta-only, independent of the structural grade); `rugsnare-ref` default pinned to `v1.5.0` (outputSchema pinning, resource content hashes, A19 payment-credential signals ship in rugsnare itself).
-- **v1.2.0**: prompts and resources compared and rendered (own sections); POLICY stop per PIN-SPEC §3.1; direction grading with icons; identical changes grouped; NEW/REMOVED grouped into single sections. Verified end to end on Anthropic's `@modelcontextprotocol/server-everything` (0.1.0 to 1.0.0): 40 of 40 findings shown, where v1.1.0 would have shown 17.
-- **v1.1.0**: initial published version (tools only: description + inputSchema).
+- **v1.4.0** fixes prompt-only and resource-only reports, includes class counts, keeps GitHub comment credentials out of the server environment and defaults to CLI v1.10.1.
+- **v1.3.1** shortens the Marketplace description.
+- **v1.3.0** introduces advisory warnings and pins CLI v1.5.0.
+- **v1.2.0** introduces prompt and resource comparisons, policy checks and grouped direction grades.
+- **v1.1.0** introduces tool description and schema comparisons.
 
-## Part of RugSnare
+## Test locally
 
-The CLI behind this action (`rugsnare`) pins MCP tool contracts (`{name, description, inputSchema}`, sha-256), gates CI on drift, and grades changes by direction (BREAKING / LOOSENED / EXPANDED / NOTATION):
+Check out [RugSnare](https://github.com/Paraphern/rugsnare) at the desired release in a sibling directory, then run
 
-- Repository: [Paraphern/rugsnare](https://github.com/Paraphern/rugsnare)
-- npm: [rugsnare](https://www.npmjs.com/package/rugsnare)
-- Verified drift case studies for popular MCP servers: [docs/servers](https://github.com/Paraphern/rugsnare/tree/main/docs/servers)
+```bash
+RUGSNARE_SRC="$PWD/../rugsnare/product/src" node --test pr-comment.test.mjs
+```
+
+The test uses a local fixture and prints reports without posting comments.
 
 ## License
 

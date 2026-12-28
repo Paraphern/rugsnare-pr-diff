@@ -1,0 +1,118 @@
+name: Verify and release the action
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths: ['.github/release-requests/v1.4.0.md']
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Select a published CLI for the read-only tests
+        id: cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref=v1.10.1
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+            ! git ls-remote --exit-code --refs https://github.com/Paraphern/rugsnare.git refs/tags/v1.10.1 >/dev/null; then
+            ref=v1.10.0
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Paraphern/rugsnare
+          ref: ${{ steps.cli.outputs.ref }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Verify the CLI pin and compare against the matching release
+        env:
+          CLI: ${{ steps.cli.outputs.ref }}
+        run: |
+          set -euo pipefail
+          test -s .github/release-requests/v1.4.0.md
+          test "v$(node -p "require('./source/product/package.json').version")" = "$CLI"
+          grep -Fx "    default: 'v1.10.1'" action.yml
+          if [[ "$CLI" == v1.10.1 ]]; then
+            cmp action.yml source/action/pr-diff/action.yml
+            cmp pr-comment.mjs source/action/pr-diff/pr-comment.mjs
+            cmp pr-comment.test.mjs source/action/pr-diff/pr-comment.test.mjs
+          fi
+      - name: Report-only, policy and isolated drift cases
+        run: RUGSNARE_SRC="$PWD/source/product/src" node --test pr-comment.test.mjs
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Paraphern/rugsnare
+          ref: v1.5.0
+          path: previous
+          persist-credentials: false
+      - name: Keep the previous explicit CLI pin usable
+        run: RUGSNARE_SRC="$PWD/previous/product/src" node --test pr-comment.test.mjs
+      - name: Compare the known clean server with its baseline
+        run: |
+          set -euo pipefail
+          mkdir -p source/stand/ci
+          cp source/corpus/01-rugpull-flights/{ci-mcp.json,server-v1-benign.js} source/stand/ci/
+          cd source/stand/ci
+          node ../../product/src/cli.js scan --config ci-mcp.json
+          RUGSNARE_SRC="$PWD/../../product/src" RUGSNARE_CONFIG=ci-mcp.json \
+            node ../../../pr-comment.mjs | tee "$RUNNER_TEMP/clean.txt"
+          grep -F 'all 2 tool contracts unchanged' "$RUNNER_TEMP/clean.txt"
+      - name: Exercise the published CLI with the action defaults
+        if: github.event_name == 'push'
+        uses: ./
+        with:
+          working-directory: source/stand/ci
+          config: ci-mcp.json
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Paraphern/rugsnare-pr-diff'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-v1.4.0
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Create the version tag and release on this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v1.4.0
+        run: |
+          set -euo pipefail
+          gh api repos/Paraphern/rugsnare/releases/tags/v1.10.1 |
+            jq -e '.tag_name=="v1.10.1" and .draft==false and .prerelease==false'
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" |
+            jq -e --arg sha "$GITHUB_SHA" '.object.type=="commit" and .object.sha==$sha'
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --latest --title "RugSnare PR diff $TAG" --notes-file ".github/release-requests/$TAG.md"
+          fi
+          gh release view "$TAG" --json tagName,isDraft,isPrerelease,url |
+            jq -er --arg tag "$TAG" 'select(.tagName==$tag and .isDraft==false and .isPrerelease==false) | .url'
+          # v1 is the only moving alias. Never retarget any versioned release.
+          current="$(gh api "repos/$GH_REPO/git/ref/tags/v1" --jq .object.sha)"
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            test "$current" = '9684420fbbcda229e7e1c6514a25ff08dbfcb305'
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/v1" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          fi
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/v1" --jq .object.sha)" = "$GITHUB_SHA"
